@@ -154,7 +154,11 @@ def dxf_to_geojson(project_id, source_crs, target_layers, centerline_layer=None,
             for e in cl_entities:
                 try:
                     if e.dxftype() in ['LINE', 'LWPOLYLINE', 'POLYLINE']:
-                        pts = list(e.points()) if e.dxftype() != 'LWPOLYLINE' else list(e.get_points('xy'))
+                        if e.dxftype() == 'LINE':
+                            pts = [e.dxf.start, e.dxf.end]
+                        else:
+                            # 곡선(Bulge) 처리를 위해 flattening 사용 (1cm 오차 허용)
+                            pts = list(e.flattening(0.01))
                         if len(pts) >= 2:
                             # 2D 좌표만 사용
                             lines.append(LineString([(p[0], p[1]) for p in pts]))
@@ -307,7 +311,11 @@ def dxf_to_geojson(project_id, source_crs, target_layers, centerline_layer=None,
                     coords = [transformer.transform(p_s[0], p_s[1]), transformer.transform(p_e[0], p_e[1])]
                     orig_coords = [[p_s[0], p_s[1]], [p_e[0], p_e[1]]]
                 elif dxftype == 'LWPOLYLINE':
-                    points = list(e.get_points('xy'))
+                    try:
+                        # [수정] 정점만 가져오는 대신 flattening을 사용하여 곡선(Bulge) 구간을 분할
+                        points = list(e.flattening(0.01))
+                    except:
+                        points = list(e.get_points('xy'))
                     if len(points) < 2: return
                     coords = [transformer.transform(p[0], p[1]) for p in points]
                     orig_coords = [[p[0], p[1]] for p in points]
@@ -315,7 +323,11 @@ def dxf_to_geojson(project_id, source_crs, target_layers, centerline_layer=None,
                     if e.closed and orig_coords[0] != orig_coords[-1]: orig_coords.append(orig_coords[0])
                     geom_type = "LineString"
                 elif dxftype == 'POLYLINE':
-                    points = list(e.points())
+                    try:
+                        # [수정] 일반 폴리라인도 곡선 처리를 위해 flattening 적용
+                        points = list(e.flattening(0.01))
+                    except:
+                        points = list(e.points())
                     if len(points) < 2: return
                     coords = [transformer.transform(p[0], p[1]) for p in points]
                     orig_coords = [[p[0], p[1]] for p in points]
