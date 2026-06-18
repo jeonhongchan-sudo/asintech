@@ -10,6 +10,7 @@ import requests
 from datetime import datetime, timedelta, timezone
 from botocore.client import Config
 import ezdxf
+from ezdxf import path
 from pyproj import Transformer
 try:
     from shapely.geometry import Point, LineString, MultiLineString
@@ -157,8 +158,12 @@ def dxf_to_geojson(project_id, source_crs, target_layers, centerline_layer=None,
                         if e.dxftype() == 'LINE':
                             pts = [e.dxf.start, e.dxf.end]
                         else:
-                            # 곡선(Bulge) 처리를 위해 flattening 사용 (1cm 오차 허용)
-                            pts = list(e.flattening(0.01))
+                            # [수정] LWPOLYLINE/POLYLINE의 Bulge(곡선) 처리를 위해 make_path 방식 적용
+                            try:
+                                pts = list(path.make_path(e).flattening(0.01))
+                            except:
+                                # 하위 버전 호환성 유지용 fallback
+                                pts = list(e.points()) if e.dxftype() != 'LWPOLYLINE' else list(e.get_points('xy'))
                         if len(pts) >= 2:
                             # 2D 좌표만 사용
                             lines.append(LineString([(p[0], p[1]) for p in pts]))
@@ -312,8 +317,8 @@ def dxf_to_geojson(project_id, source_crs, target_layers, centerline_layer=None,
                     orig_coords = [[p_s[0], p_s[1]], [p_e[0], p_e[1]]]
                 elif dxftype == 'LWPOLYLINE':
                     try:
-                        # [수정] 정점만 가져오는 대신 flattening을 사용하여 곡선(Bulge) 구간을 분할
-                        points = list(e.flattening(0.01))
+                        # [수정] Bulge(곡선) 구간을 세밀하게 분할하기 위해 make_path를 사용하여 직선화
+                        points = list(path.make_path(e).flattening(0.01))
                     except:
                         points = list(e.get_points('xy'))
                     if len(points) < 2: return
@@ -324,8 +329,8 @@ def dxf_to_geojson(project_id, source_crs, target_layers, centerline_layer=None,
                     geom_type = "LineString"
                 elif dxftype == 'POLYLINE':
                     try:
-                        # [수정] 일반 폴리라인도 곡선 처리를 위해 flattening 적용
-                        points = list(e.flattening(0.01))
+                        # [수정] 일반 Polyline도 make_path를 통해 곡선 처리를 확실히 수행
+                        points = list(path.make_path(e).flattening(0.01))
                     except:
                         points = list(e.points())
                     if len(points) < 2: return
