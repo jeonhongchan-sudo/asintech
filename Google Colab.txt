@@ -25,7 +25,7 @@ if not os.path.exists('/usr/local/bin/tippecanoe'):
         print("✅ 빌드 완료 및 캐시 저장 성공")
 
 # 3. 필수 라이브러리 설치
-!pip install -q supabase boto3 ezdxf pandas ipywidgets requests pyproj shapely geopandas
+!pip install -q supabase boto3 ezdxf pandas ipywidgets requests pyproj shapely geopandas pyshp
 
 import os
 import io
@@ -35,9 +35,11 @@ import json
 import uuid
 import base64
 import datetime
+import re
 import requests
 import subprocess
 import shutil
+import zipfile
 import pandas as pd
 import ipywidgets as widgets
 from IPython.display import display, clear_output
@@ -46,6 +48,7 @@ from google.colab import files as colab_files
 from supabase import create_client
 import boto3
 import ezdxf
+from ezdxf import path
 from pyproj import Transformer
 from shapely.geometry import Point, LineString
 from shapely.ops import linemerge
@@ -192,7 +195,7 @@ class R2Manager:
             except Exception as e:
                 print(f"[R2] 연결 실패: {e}")
 
-    def upload_file(self, file_name, file_data, content_type='application/octet-stream'):
+    def upload_file(self, file_name, file_data, content_type='application/octet-stream', cache_control=None):
         if not self.enabled: return False
         try:
             if hasattr(file_data, 'seek'): file_data.seek(0)
@@ -201,7 +204,7 @@ class R2Manager:
                 Key=file_name,
                 Body=file_data,
                 ContentType=content_type,
-                CacheControl="public, max-age=31536000"
+                CacheControl=cache_control or "public, max-age=31536000"
             )
             return True
         except Exception as e:
@@ -259,10 +262,396 @@ def get_chainage_details(line_geom, pt_geom, total_length, reverse=False):
         km = int(final_dist / 1000)
         m = final_dist % 1000
 
-        # [동기화] 정밀도 및 포맷 통일 (0+000.000)
         return f"{km}+{m:07.3f}/상행({direction_str})/{offset:.3f}"
     except:
         return None
+
+
+def sanitize_cad_text(s):
+    if not s: return ""
+    s = str(s).lower()
+    s = re.sub(r'\s+', '', s)
+    s = re.sub(r'%%[cdp]', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'[/\\-_.\(\)\[\]]', '', s)
+    return s
+
+
+def convert_shp_to_dxf_server(shp_paths, dxf_path, layer_field='LAYER'):
+    """여러 SHP 파일을 읽어 하나의 DXF로 병합 변환"""
+    try:
+        import shapefile
+        print(f"Converting {len(shp_paths)} SHP files to a single DXF: {dxf_path}")
+        doc = ezdxf.new('R2007')
+        doc.header['$DWGCODEPAGE'] = 'ANSI_949'
+        msp = doc.modelspace()
+
+        for shp_path in shp_paths:
+            print(f"  -> Processing: {os.path.basename(shp_path)}")
+            try:
+                sf = shapefile.Reader(shp_path, encoding='cp949')
+            except Exception as e:
+                print(f"     ❌ Failed to read {shp_path}: {e}")
+                continue
+
+            fields = [f[0].upper() for f in sf.fields[1:]]
+            layer_idx = fields.index(layer_field.upper()) if layer_field.upper() in fields else -1
+            text_idx = -1
+            for tf in ['TEXTSTRING', 'STRING', 'TEXT', 'NAME', 'LABEL', 'CNAME']:
+                if tf in fields:
+                    text_idx = fields.index(tf)
+                    break
+
+            default_layer = os.path.splitext(os.path.basename(shp_path))[0]
+            for shape_rec in sf.shapeRecords():
+                shape = shape_rec.shape
+                record = shape_rec.record
+                layer_name = str(record[layer_idx]).strip().replace(" ", "_") if layer_idx != -1 else default_layer
+                if not layer_name or layer_name.lower() == 'none':
+                    layer_name = default_layer
+
+                if layer_name not in doc.layers:
+                    doc.layers.new(name=layer_name)
+
+                if shape.shapeType == shapefile.POINT:
+                    pt = shape.points[0]
+                    msp.add_point(pt, dxfattribs={'layer': layer_name})
+                    if text_idx != -1:
+                        text_val = str(record[text_idx]).strip()
+                        if text_val:
+                            msp.add_text(text_val, dxfattribs={'insert': pt, 'layer': layer_name, 'height': 2.0})
+                elif shape.shapeType in [shapefile.POLYLINE, shapefile.POLYLINEZ]:
+                    parts = list(shape.parts) + [len(shape.points)]
+                    for i in range(len(parts)-1):
+                        pts = shape.points[parts[i]:parts[i+1]]
+                        if len(pts) >= 2:
+                            msp.add_lwpolyline(pts, dxfattribs={'layer': layer_name})
+                elif shape.shapeType in [shapefile.POLYGON, shapefile.POLYGONZ]:
+                    parts = list(shape.parts) + [len(shape.points)]
+                    for i in range(len(parts)-1):
+                        pts = shape.points[parts[i]:parts[i+1]]
+                        if len(pts) >= 3:
+                            msp.add_lwpolyline(pts, is_closed=True, dxfattribs={'layer': layer_name})
+
+        doc.saveas(dxf_path)
+        print("SHP to DXF pre-processing complete.")
+        return True
+    except Exception as e:
+        print(f"Error in SHP to DXF pre-processing: {e}")
+        return False
+
+
+def convert_dxf_to_geojson(project_id, source_crs, target_layers, dxf_path='input.dxf', centerline_layer=None, reverse_chainage=False):
+    """DXF 파일을 GeoJSON으로 변환하고 분리된 레이어 파일을 생성"""
+    print(f"Converting DXF to GeoJSON (CRS: {source_crs})...")
+    print(f"Target Layers: {target_layers}")
+
+    try:
+        transformer = Transformer.from_crs(source_crs, 'EPSG:4326', always_xy=True)
+        doc = ezdxf.readfile(dxf_path)
+        msp = doc.modelspace()
+        print(f"DXF Loaded. Entities in Modelspace: {len(msp)}")
+
+        centerline_geom = None
+        centerline_len = 0
+        if centerline_layer and LineString:
+            print(f"Processing Centerline Layer: {centerline_layer}")
+            lines = []
+            cl_entities = msp.query(f'*[layer=="{centerline_layer}"]')
+            for e in cl_entities:
+                try:
+                    if e.dxftype() in ['LINE', 'LWPOLYLINE', 'POLYLINE']:
+                        if e.dxftype() == 'LINE':
+                            pts = [e.dxf.start, e.dxf.end]
+                        else:
+                            pts = list(path.make_path(e).flattening(0.01))
+                        if len(pts) >= 2:
+                            lines.append(LineString([(p[0], p[1]) for p in pts]))
+                except:
+                    pass
+            if lines:
+                try:
+                    merged = linemerge(lines)
+                    centerline_geom = merged
+                    centerline_len = merged.length
+                    print(f"Centerline constructed. Total Length: {centerline_len:.2f}")
+                except Exception as e:
+                    print(f"Centerline merge failed: {e}")
+
+        features_map = {'Point': [], 'LineString': [], 'Polygon': []}
+
+        def process_entity(e):
+            try:
+                if target_layers and e.dxf.layer not in target_layers:
+                    return
+                dxftype = e.dxftype()
+
+                if dxftype in ['LWPOLYLINE', 'POLYLINE']:
+                    segments = []
+                    if dxftype == 'LWPOLYLINE' and e.has_width:
+                        pts = list(e.get_points('xyseb'))
+                        for i in range(len(pts) - 1):
+                            segments.append({'p1': (pts[i][0], pts[i][1]), 'p2': (pts[i + 1][0], pts[i + 1][1]), 'w1': pts[i][2], 'w2': pts[i][3]})
+                    elif dxftype == 'POLYLINE':
+                        verts = list(e.vertices)
+                        if any(v.dxf.start_width > 0 or v.dxf.end_width > 0 for v in verts):
+                            for i in range(len(verts) - 1):
+                                segments.append({'p1': verts[i].dxf.location[:2], 'p2': verts[i + 1].dxf.location[:2], 'w1': verts[i].dxf.start_width, 'w2': verts[i].dxf.end_width})
+                    if segments:
+                        processed_as_polygon = False
+                        for seg in segments:
+                            w1, w2 = seg['w1'], seg['w2']
+                            if w1 <= 0 and w2 <= 0: continue
+                            p1, p2 = seg['p1'], seg['p2']
+                            dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+                            length = math.hypot(dx, dy)
+                            if length == 0: continue
+                            nx, ny = -dy / length, dx / length
+                            v = [
+                                (p1[0] + nx * w1 / 2, p1[1] + ny * w1 / 2),
+                                (p2[0] + nx * w2 / 2, p2[1] + ny * w2 / 2),
+                                (p2[0] - nx * w2 / 2, p2[1] - ny * w2 / 2),
+                                (p1[0] - nx * w1 / 2, p1[1] - ny * w1 / 2)
+                            ]
+                            poly_coords = [transformer.transform(pt[0], pt[1]) for pt in v]
+                            poly_coords.append(poly_coords[0])
+                            feat = {'type': 'Feature', 'geometry': {'type': 'Polygon', 'coordinates': [poly_coords]}, 'properties': {'handle': e.dxf.handle, 'layer': e.dxf.layer, 'dxftype': f'Polygon_from_{dxftype}', 'color': e.dxf.get('color', 256)}}
+                            features_map['Polygon'].append(feat)
+                            processed_as_polygon = True
+                        if processed_as_polygon: return
+
+                if dxftype == 'INSERT':
+                    for sub_e in e.virtual_entities():
+                        process_entity(sub_e)
+                    return
+
+                if dxftype not in ['TEXT', 'MTEXT', 'POINT', 'CIRCLE', 'LWPOLYLINE', 'LINE', 'POLYLINE', 'ARC', 'SPLINE', 'ELLIPSE', 'INSERT']:
+                    return
+
+                geom_type = None
+                coords = []
+                props = {'handle': e.dxf.handle, 'layer': e.dxf.layer, 'dxftype': dxftype, 'color': e.dxf.get('color', 256)}
+
+                tm_pt = None
+                if dxftype in ['TEXT', 'MTEXT', 'INSERT']:
+                    tm_pt = e.dxf.insert
+                elif dxftype == 'POINT':
+                    tm_pt = e.dxf.location
+                elif dxftype == 'CIRCLE':
+                    tm_pt = e.dxf.center
+                elif dxftype == 'LINE':
+                    tm_pt = e.dxf.start
+
+                if tm_pt:
+                    props['tm_x'] = tm_pt[0]
+                    props['tm_y'] = tm_pt[1]
+                    if centerline_geom:
+                        try:
+                            pt_obj = Point(tm_pt[0], tm_pt[1])
+                            c_info = get_chainage_details(centerline_geom, pt_obj, centerline_len, reverse_chainage)
+                            if c_info: props['chainage'] = c_info
+                        except:
+                            pass
+
+                if e.dxf.hasattr('rotation'):
+                    props['rotation'] = -float(e.dxf.rotation)
+                if dxftype in ['TEXT', 'MTEXT']:
+                    props['align_h'] = e.dxf.get('halign', 0)
+                    props['align_v'] = e.dxf.get('valign', 0)
+                if dxftype in ['TEXT', 'MTEXT']:
+                    props['text'] = e.dxf.text if dxftype == 'TEXT' else e.text
+
+                if dxftype == 'LINE':
+                    geom_type = 'LineString'
+                    coords = [transformer.transform(e.dxf.start[0], e.dxf.start[1]), transformer.transform(e.dxf.end[0], e.dxf.end[1])]
+                elif dxftype in ['LWPOLYLINE', 'POLYLINE']:
+                    try:
+                        points = list(path.make_path(e).flattening(0.01))
+                    except Exception:
+                        points = list(e.get_points('xy')) if dxftype == 'LWPOLYLINE' else list(e.points())
+                    if len(points) < 2: return
+                    coords = [transformer.transform(p[0], p[1]) for p in points]
+                    if (dxftype == 'LWPOLYLINE' and e.closed) or (dxftype == 'POLYLINE' and e.is_closed) and coords[0] != coords[-1]:
+                        coords.append(coords[0])
+                    geom_type = 'LineString'
+                elif dxftype == 'CIRCLE':
+                    geom_type = 'Point'
+                    p = e.dxf.center
+                    coords = transformer.transform(p[0], p[1])
+                elif dxftype in ['TEXT', 'MTEXT', 'POINT', 'INSERT']:
+                    geom_type = 'Point'
+                    p = e.dxf.insert if dxftype in ['TEXT', 'MTEXT', 'INSERT'] else e.dxf.location
+                    coords = transformer.transform(p[0], p[1])
+                elif dxftype in ['ARC', 'SPLINE', 'ELLIPSE']:
+                    try:
+                        points = list(e.flattening(0.001))
+                        if len(points) >= 2:
+                            coords = [transformer.transform(p[0], p[1]) for p in points]
+                            geom_type = 'LineString'
+                    except:
+                        pass
+
+                if geom_type and coords:
+                    if dxftype != 'INSERT':
+                        feat = {'type': 'Feature', 'geometry': {'type': geom_type, 'coordinates': coords}, 'properties': props}
+                        features_map[geom_type].append(feat)
+
+            except Exception:
+                pass
+
+        for e in msp:
+            process_entity(e)
+
+        combined_features = features_map['Point'] + features_map['LineString'] + features_map['Polygon']
+        if combined_features:
+            with open('temp_combined.geojson', 'w', encoding='utf-8') as f:
+                json.dump({'type': 'FeatureCollection', 'features': combined_features}, f, ensure_ascii=False)
+        if features_map['Polygon']:
+            with open('temp_polygon.geojson', 'w', encoding='utf-8') as f:
+                json.dump({'type': 'FeatureCollection', 'features': features_map['Polygon']}, f, ensure_ascii=False)
+        if features_map['Point']:
+            with open('temp_point.geojson', 'w', encoding='utf-8') as f:
+                json.dump({'type': 'FeatureCollection', 'features': features_map['Point']}, f, ensure_ascii=False)
+        if features_map['LineString']:
+            with open('temp_line.geojson', 'w', encoding='utf-8') as f:
+                json.dump({'type': 'FeatureCollection', 'features': features_map['LineString']}, f, ensure_ascii=False)
+
+        return True
+    except Exception as e:
+        print(f"GeoJSON conversion error: {e}")
+        return False
+
+
+def run_recalculation(project_id, dxf_path):
+    """도면 갱신 시 기존 계산 정보(연장, 수량 등)를 자동으로 재계산하여 Supabase 업데이트"""
+    supabase = db.client if db.enabled else None
+    if not supabase:
+        print("⚠️ Supabase client not available for recalculation.")
+        return
+
+    print(f"Starting automatic recalculation for Project {project_id}...")
+    try:
+        res = supabase.table('project_details').select('*').eq('project_id', project_id).execute()
+        if not res.data:
+            print("  -> No project details found to update.")
+            return
+
+        details = res.data[0]
+        doc = ezdxf.readfile(dxf_path)
+        msp = doc.modelspace()
+
+        pipe_info = details.get('pipe_info', {})
+        p_headers = pipe_info.get('headers', [])
+        p_data = pipe_info.get('data', [])
+        idx_len = next((i for i, h in enumerate(p_headers) if h and '연장' in str(h)), -1)
+        idx_meta = next((i for i, h in enumerate(p_headers) if h == '_layers'), -1)
+        if idx_len != -1 and idx_meta != -1:
+            total_m = 0.0
+            for i, row in enumerate(p_data):
+                row = list(row)
+                layers = []
+                if 0 <= idx_meta < len(row):
+                    layers = [l.strip().upper() for l in str(row[idx_meta]).split(',') if l.strip()]
+                if not layers:
+                    try: total_m += float(row[idx_len])
+                    except: pass
+                    p_data[i] = row
+                    continue
+                row_len = 0.0
+                for e in msp:
+                    if e.dxf.layer.upper() not in layers or e.dxf.invisible: continue
+                    if e.dxftype() == 'LINE':
+                        row_len += e.dxf.start.distance(e.dxf.end)
+                    elif e.dxftype() == 'CIRCLE':
+                        row_len += 2 * math.pi * e.dxf.radius
+                    elif getattr(e, 'length', None):
+                        row_len += e.length
+                    elif e.dxftype() in ('LWPOLYLINE', 'POLYLINE'):
+                        pts = list(e.get_points()) if e.dxftype() == 'LWPOLYLINE' else [v.dxf.location for v in e.vertices]
+                        for idx_v in range(len(pts)-1):
+                            p1, p2 = pts[idx_v], pts[idx_v+1]
+                            row_len += ((p1[0]-p2[0])**2 + (p1[1]-p2[1])**2)**0.5
+                row[idx_len] = f"{row_len:.2f}"
+                total_m += row_len
+                p_data[i] = row
+            pipe_info['total'] = f"{total_m / 1000.0:.2f}"
+
+        man_info = details.get('manholes_info', {})
+        m_headers = man_info.get('headers', [])
+        m_data = man_info.get('data', [])
+        idx_qty = next((i for i, h in enumerate(m_headers) if h and '수량' in str(h)), -1)
+        idx_meta = next((i for i, h in enumerate(m_headers) if h == '_layers'), -1)
+        if idx_qty != -1 and idx_meta != -1:
+            total_man = 0
+            for i, row in enumerate(m_data):
+                row = list(row)
+                layers = []
+                if 0 <= idx_meta < len(row):
+                    layers = [l.strip().upper() for l in str(row[idx_meta]).split(',') if l.strip()]
+                if not layers:
+                    try: total_man += int(float(row[idx_qty]))
+                    except: pass
+                    m_data[i] = row
+                    continue
+                row_qty = 0
+                for e in msp:
+                    if e.dxf.layer.upper() in layers:
+                        row_qty += 1
+                row[idx_qty] = str(row_qty)
+                total_man += row_qty
+                m_data[i] = row
+            man_info['total'] = str(total_man)
+
+        fac_info = details.get('facilities_info', {})
+        f_headers = fac_info.get('headers', [])
+        f_data = fac_info.get('data', [])
+        f_syns = fac_info.get('synonyms', [])
+        f_nd = fac_info.get('needs_diam', [])
+        f_excls_list = fac_info.get('exclusions', [])
+        idx_f_name, idx_f_qty = 0, next((i for i, h in enumerate(f_headers) if h and '수량' in str(h)), -1)
+        idx_f_diam = next((i for i, h in enumerate(f_headers) if h and '관경' in str(h)), -1)
+        idx_f_meta = next((i for i, h in enumerate(f_headers) if h == '_layers'), -1)
+        if idx_f_qty != -1:
+            all_entities = list(msp.query('TEXT MTEXT'))
+            for insert in msp.query('INSERT'):
+                all_entities.extend([e for e in insert.virtual_entities() if e.dxftype() in ('TEXT', 'MTEXT')])
+            all_text_data = []
+            for e in all_entities:
+                txt = e.dxf.text if e.dxftype() == 'TEXT' else (e.plain_text() if hasattr(e, 'plain_text') else e.text)
+                all_text_data.append((sanitize_cad_text(txt), e.dxf.layer.upper()))
+            for i, row in enumerate(f_data):
+                row = list(row)
+                name = str(row[idx_f_name]).strip()
+                diam = str(row[idx_f_diam]).strip() if idx_f_diam != -1 else ''
+                syn_str = f_syns[i] if i < len(f_syns) else ''
+                val_nd = f_nd[i] if i < len(f_nd) else True
+                needs_diam = True if val_nd is None else bool(val_nd)
+                excl_str = f_excls_list[i] if i < len(f_excls_list) else '하단'
+                keywords = [name] + [s.strip() for s in syn_str.split(',') if s.strip()]
+                exclusions = [ex.strip() for ex in excl_str.split(',') if ex.strip()]
+                if '하단' not in exclusions: exclusions.append('하단')
+                layers = []
+                if idx_f_meta != -1 and idx_f_meta < len(row):
+                    layers = [l.strip().upper() for l in str(row[idx_f_meta]).split(',') if l.strip()]
+                s_excls = [sanitize_cad_text(ex) for ex in exclusions]
+                search_patterns = [sanitize_cad_text(kw + diam) for kw in keywords] if needs_diam and diam else [sanitize_cad_text(kw) for kw in keywords]
+                if keywords[0]:
+                    count = 0
+                    for t_val, t_layer in all_text_data:
+                        if layers and t_layer not in layers: continue
+                        if any(ex in t_val for ex in s_excls): continue
+                        if any(pat in t_val for pat in search_patterns):
+                            count += 1
+                    row[idx_f_qty] = str(count)
+                f_data[i] = row
+
+        update_payload = {'pipe_info': pipe_info, 'manholes_info': man_info, 'facilities_info': fac_info, 'updated_at': datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        res = supabase.table('project_details').update(update_payload).eq('project_id', project_id).execute()
+        if res.data:
+            print('  -> Recalculation and Supabase update complete.')
+        else:
+            print(f'  -> ⚠️ Supabase update failed: No rows matched project_id {project_id}')
+    except Exception as e:
+        print(f'  -> ❌ Recalculation failed: {e}')
 
 # 매니저 인스턴스 생성
 db = SupabaseManager(SUPABASE_URL, SUPABASE_KEY)
@@ -300,9 +689,9 @@ drive_path_input = widgets.Text(
     layout=widgets.Layout(width='95%')
 )
 local_file_upload = widgets.FileUpload(
-    accept='.dxf',
+    accept='.dxf,.zip,.shp',
     multiple=True,
-    description='로컬 DXF 선택',
+    description='로컬 파일 선택',
     layout=widgets.Layout(width='95%')
 )
 upload_btn = widgets.Button(description="파일 업로드 실행", button_style='primary', icon="upload")
@@ -516,60 +905,58 @@ def upload_files(b):
                     if hasattr(content, 'tobytes'): content = content.tobytes()
                     uploaded_files.append((info.get('name'), content))
 
-        # 업로드 처리
         if not uploaded_files:
-            print("업로드할 DXF 파일이 없습니다.")
+            print("업로드할 파일이 없습니다.")
             return
 
         print(f"총 {len(uploaded_files)}개 파일 업로드 시작...")
         extracted_layers = []
 
         for fname, data in uploaded_files:
-            # 기존 로직: 기존 데이터 삭제 후 업로드 (옵션이지만 여기선 덮어쓰기/추가)
-            # R2 Key 생성
-            key = f"cad_data/CAD_{project_id}.dxf" # 단일 파일 구조 가정 (기존 로직 참조)
-            # 만약 여러 파일이면 이름 유지: key = f"cad_data/{project_id}/{fname}"
-
-            # 기존 앱 로직에 따라 CAD_{pid}.dxf 로 저장 (가장 마지막 파일이 덮어씀)
-            print(f"Uploading {fname} -> {key} ...")
-
-            if r2.upload_file(key, io.BytesIO(data) if isinstance(data, bytes) else data, 'application/dxf'):
-                db.upsert_cad_file_metadata(project_id, 'dxf', key, len(data), source_crs=crs_radio.value)
-                print("성공.")
-
-                # 마지막 DXF 파일의 레이어 분석
-                try:
-                    # ezdxf: ASCII DXF는 Text Stream, Binary DXF는 Binary Stream 필요
-                    if isinstance(data, bytes):
-                        if data.startswith(b'AutoCAD Binary DXF'):
-                            doc = ezdxf.read(io.BytesIO(data))
-                        else:
-                            try:
-                                doc = ezdxf.read(io.TextIOWrapper(io.BytesIO(data), encoding='cp949'))
-                            except:
-                                doc = ezdxf.read(io.TextIOWrapper(io.BytesIO(data), encoding='utf-8', errors='ignore'))
-                    else:
-                        doc = ezdxf.read(io.StringIO(data))
-
-                    extracted_layers = sorted(list(set([e.dxf.layer for e in doc.modelspace()])))
-                except Exception as e:
-                    print(f"레이어 분석 실패: {e}")
+            lower_name = fname.lower()
+            if lower_name.endswith('.zip'):
+                key = f"cad_data/CAD_{project_id}.zip"
+                content_type = 'application/zip'
+                if r2.upload_file(key, io.BytesIO(data) if isinstance(data, bytes) else data, content_type):
+                    db.upsert_cad_file_metadata(project_id, 'zip', key, len(data), source_crs=crs_radio.value)
+                    print(f"ZIP 업로드 성공: {fname}")
+            elif lower_name.endswith('.shp'):
+                key = f"cad_data/CAD_{project_id}.shp"
+                content_type = 'application/x-shapefile'
+                if r2.upload_file(key, io.BytesIO(data) if isinstance(data, bytes) else data, content_type):
+                    db.upsert_cad_file_metadata(project_id, 'shp', key, len(data), source_crs=crs_radio.value)
+                    print(f"SHP 업로드 성공: {fname}")
             else:
-                print("실패.")
+                key = f"cad_data/CAD_{project_id}.dxf"
+                content_type = 'application/dxf'
+                if r2.upload_file(key, io.BytesIO(data) if isinstance(data, bytes) else data, content_type):
+                    db.upsert_cad_file_metadata(project_id, 'dxf', key, len(data), source_crs=crs_radio.value)
+                    print(f"DXF 업로드 성공: {fname}")
+
+                    try:
+                        if isinstance(data, bytes):
+                            if data.startswith(b'AutoCAD Binary DXF'):
+                                doc = ezdxf.read(io.BytesIO(data))
+                            else:
+                                try:
+                                    doc = ezdxf.read(io.TextIOWrapper(io.BytesIO(data), encoding='cp949'))
+                                except:
+                                    doc = ezdxf.read(io.TextIOWrapper(io.BytesIO(data), encoding='utf-8', errors='ignore'))
+                        else:
+                            doc = ezdxf.read(io.StringIO(data))
+                        extracted_layers = sorted(list(set([e.dxf.layer for e in doc.modelspace()])))
+                    except Exception as e:
+                        print(f"레이어 분석 실패: {e}")
 
         print("모든 작업 완료.")
         load_files(project_id)
 
-        # 변환 UI 활성화
         if extracted_layers:
             current_upload_info['pid'] = project_id
             current_upload_info['layers'] = extracted_layers
-
             layer_options = ['(선택 안함)'] + extracted_layers
             layer_dropdown.options = layer_options
             layer_dropdown.value = layer_options[0]
-
-            # 변환 대상 레이어 설정 (전체 선택 상태가 기본)
             target_layers_select.options = extracted_layers
             target_layers_select.value = extracted_layers
 
@@ -597,227 +984,54 @@ def run_conversion(b):
             return
 
         print(f"🚀 변환 작업 시작 (PID: {pid})")
-        print("1. DXF 파일 준비 중...")
+        print("1. 입력 파일 준비 중...")
 
-        # R2에서 DXF 다운로드
-        dxf_key = f"cad_data/CAD_{pid}.dxf"
-        local_dxf = f"temp_{pid}.dxf"
-
-        # 기존 파일 정리
-        if os.path.exists(local_dxf): os.remove(local_dxf)
-
-        # 다운로드 (BytesIO -> File)
-        try:
-            # R2Manager에 download_file_to_path가 없으므로 get_object 사용
-            obj = r2.client.get_object(Bucket=r2.bucket_name, Key=dxf_key)
-            with open(local_dxf, 'wb') as f:
-                f.write(obj['Body'].read())
-        except Exception as e:
-            print(f"❌ DXF 다운로드 실패: {e}")
-            return
-
-        # 변환 설정
         source_crs = crs_radio.value
         target_crs = "EPSG:4326"
         centerline_layer = None if layer_dropdown.value == '(선택 안함)' else layer_dropdown.value
         is_reverse = reverse_check.value
         cache_policy = cache_radio.value
 
-        print(f"2. 좌표 변환 및 GeoJSON 생성 ({source_crs} -> {target_crs})...")
+        input_key = f"cad_data/CAD_{pid}.dxf"
+        local_dxf = f"temp_{pid}.dxf"
+        local_zip = f"temp_{pid}.zip"
+        local_shp_dir = f"temp_{pid}_shp"
+
+        if os.path.exists(local_dxf): os.remove(local_dxf)
+        if os.path.exists(local_zip): os.remove(local_zip)
+        if os.path.isdir(local_shp_dir): shutil.rmtree(local_shp_dir)
 
         try:
-            transformer = Transformer.from_crs(source_crs, target_crs, always_xy=True)
-            doc = ezdxf.readfile(local_dxf)
-            msp = doc.modelspace()
-
-            # 중심선 처리
-            centerline_geom = None
-            centerline_len = 0
-            if centerline_layer:
-                print(f"   - 중심선 레이어 '{centerline_layer}' 분석 중...")
-                cl_lines = []
-                for e in msp.query(f'*[layer=="{centerline_layer}"]'):
-                    if e.dxftype() in ['LINE', 'LWPOLYLINE', 'POLYLINE']:
-                        try:
-                            pts = list(e.points()) if e.dxftype() != 'LWPOLYLINE' else list(e.get_points('xy'))
-                            if len(pts) >= 2:
-                                cl_lines.append(LineString([(p[0], p[1]) for p in pts]))
-                        except: pass
-                if cl_lines:
-                    centerline_geom = linemerge(cl_lines)
-                    centerline_len = centerline_geom.length
-
-            # 엔티티 변환
-            features = {'Point': [], 'LineString': [], 'Polygon': []}
-
-            def process_entity(e, is_inside_block=False):
-                dxftype = e.dxftype()
-
-                if e.dxftype() == 'INSERT':
-                    # 블록 자체 레이어가 선택되지 않았더라도 내부 객체 탐색을 위해 재귀 호출
-                    for sub in e.virtual_entities(): process_entity(sub, is_inside_block=True)
+            obj = r2.client.get_object(Bucket=r2.bucket_name, Key=input_key)
+            with open(local_dxf, 'wb') as f:
+                f.write(obj['Body'].read())
+        except Exception:
+            try:
+                zip_key = f"cad_data/CAD_{pid}.zip"
+                obj = r2.client.get_object(Bucket=r2.bucket_name, Key=zip_key)
+                with open(local_zip, 'wb') as f:
+                    f.write(obj['Body'].read())
+                with zipfile.ZipFile(local_zip, 'r') as zip_ref:
+                    zip_ref.extractall(local_shp_dir)
+                shp_files = []
+                for root, dirs, files in os.walk(local_shp_dir):
+                    for f in files:
+                        if f.lower().endswith('.shp'):
+                            shp_files.append(os.path.join(root, f))
+                if shp_files and convert_shp_to_dxf_server(shp_files, local_dxf):
+                    print("✅ ZIP 입력 SHP를 DXF로 변환했습니다.")
+                else:
+                    print("❌ ZIP 내 SHP 파일을 찾지 못했습니다.")
                     return
-
-                # 레이어 필터링 (선택된 레이어가 있을 때만 동작)
-                if selected_target_layers:
-                    if is_inside_block and e.dxf.layer == '0':
-                        pass
-                    elif e.dxf.layer not in selected_target_layers:
-                        return
-
-                if dxftype not in ['TEXT', 'MTEXT', 'POINT', 'CIRCLE', 'LWPOLYLINE', 'LINE', 'POLYLINE', 'ARC', 'SPLINE', 'ELLIPSE', 'INSERT']: return
-
-                # [NEW] Special handling for polylines with width (synchronizing from convert_r2.py)
-                if dxftype in ['LWPOLYLINE', 'POLYLINE']:
-                    segments = []
-                    if dxftype == 'LWPOLYLINE' and e.has_width:
-                        pts = list(e.get_points('xyseb'))
-                        for i in range(len(pts) - 1):
-                            segments.append({
-                                'p1': (pts[i][0], pts[i][1]), 'p2': (pts[i+1][0], pts[i+1][1]),
-                                'w1': pts[i][2], 'w2': pts[i][3]
-                            })
-                    elif dxftype == 'POLYLINE':
-                        verts = list(e.vertices)
-                        if any(v.dxf.start_width > 0 or v.dxf.end_width > 0 for v in verts):
-                            for i in range(len(verts) - 1):
-                                segments.append({
-                                    'p1': verts[i].dxf.location[:2], 'p2': verts[i+1].dxf.location[:2],
-                                    'w1': verts[i].dxf.start_width, 'w2': verts[i].dxf.end_width
-                                })
-
-                    if segments:
-                        processed_as_polygon = False
-                        for seg in segments:
-                            w1, w2 = seg['w1'], seg['w2']
-                            if w1 <= 0 and w2 <= 0: continue
-                            p1, p2 = seg['p1'], seg['p2']
-                            dx, dy = p2[0] - p1[0], p2[1] - p1[1]
-                            length = math.hypot(dx, dy)
-                            if length == 0: continue
-                            nx, ny = -dy / length, dx / length
-                            v = [
-                                (p1[0] + nx * w1 / 2, p1[1] + ny * w1 / 2),
-                                (p2[0] + nx * w2 / 2, p2[1] + ny * w2 / 2),
-                                (p2[0] - nx * w2 / 2, p2[1] - ny * w2 / 2),
-                                (p1[0] - nx * w1 / 2, p1[1] - ny * w1 / 2)
-                            ]
-                            poly_coords = [transformer.transform(pt[0], pt[1]) for pt in v]
-                            poly_coords.append(poly_coords[0])
-                            poly_props = {
-                                "handle": e.dxf.handle,
-                                "layer": e.dxf.layer,
-                                "dxftype": f"Polygon_from_{dxftype}",
-                                "color": e.dxf.get('color', 256)
-                            }
-                            features['Polygon'].append({"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [poly_coords]}, "properties": poly_props})
-                            processed_as_polygon = True
-                        if processed_as_polygon: return
-
-                geom_type = None
-                coords = []
-                props = {
-                    "handle": e.dxf.handle,
-                    "layer": e.dxf.layer,
-                    "dxftype": dxftype,
-                    "color": e.dxf.get('color', 256)
-                }
-
-                # [추가] 원본 TM 좌표 추출 (convert_r2.py와 동기화)
-                tm_pt = None
-                if dxftype in ['TEXT', 'MTEXT', 'INSERT']:
-                    tm_pt = e.dxf.insert
-                elif dxftype == 'POINT':
-                    tm_pt = e.dxf.location
-                elif dxftype == 'CIRCLE':
-                    tm_pt = e.dxf.center
-                elif dxftype == 'LINE':
-                    tm_pt = e.dxf.start
-
-                if tm_pt:
-                    props['tm_x'] = tm_pt[0]
-                    props['tm_y'] = tm_pt[1]
-
-                    # [동기화] 체인리지 계산 로직 통합
-                    if centerline_geom:
-                        try:
-                            pt_obj = Point(tm_pt[0], tm_pt[1])
-                            c_info = get_chainage_details(centerline_geom, pt_obj, centerline_len, is_reverse)
-                            if c_info: props['chainage'] = c_info
-                        except: pass
-
-                # 회전 및 정렬 정보 추출
-                if e.dxf.hasattr('rotation'):
-                    props['rotation'] = -float(e.dxf.rotation)
-                if dxftype in ['TEXT', 'MTEXT']:
-                    props['align_h'] = e.dxf.get('halign', 0)
-                    props['align_v'] = e.dxf.get('valign', 0)
-
-                # 텍스트 내용
-                if dxftype in ['TEXT', 'MTEXT']:
-                    props['text'] = e.dxf.text if dxftype == 'TEXT' else e.text
-
-                # 좌표 변환 로직 (간소화)
-                pts = []
-                if dxftype == 'LINE':
-                    pts = [e.dxf.start, e.dxf.end]
-                    geom_type = "LineString"
-                elif dxftype in ['ARC', 'SPLINE', 'ELLIPSE']:
-                    try:
-                        pts = list(e.flattening(0.001))
-                        geom_type = "LineString"
-                    except: pass
-                elif dxftype in ['LWPOLYLINE', 'POLYLINE']:
-                    pts = list(e.points()) if dxftype == 'POLYLINE' else list(e.get_points('xy'))
-                    # [수정] 닫힌 폴리라인의 마지막 선 세그먼트 복구 로직 추가
-                    if (dxftype == 'LWPOLYLINE' and e.closed) or (dxftype == 'POLYLINE' and e.is_closed):
-                        if pts and pts[0] != pts[-1]:
-                            pts.append(pts[0])
-                    geom_type = "LineString"
-                elif dxftype in ['POINT', 'TEXT', 'MTEXT', 'CIRCLE']:
-                    p = e.dxf.insert if dxftype in ['TEXT', 'MTEXT'] else (e.dxf.center if dxftype == 'CIRCLE' else e.dxf.location)
-                    pts = [p]
-                    geom_type = "Point"
-
-                # 투영 변환
-                for p in pts:
-                    lon, lat = transformer.transform(p[0], p[1])
-                    coords.append([lon, lat])
-
-                if not coords: return
-
-                if geom_type == "Point":
-                    coords = coords[0]
-
-                features[geom_type].append({
-                    "type": "Feature",
-                    "geometry": {"type": geom_type, "coordinates": coords},
-                    "properties": props
-                })
-
-            for e in msp: process_entity(e)
-
-            # GeoJSON 저장
-            geojson_files = []
-            if features['Polygon']:
-                with open("temp_polygon.geojson", "w", encoding="utf-8") as f:
-                    json.dump({"type": "FeatureCollection", "features": features['Polygon']}, f, ensure_ascii=False)
-                geojson_files.append(("temp_polygon.geojson", "polygon"))
-
-            if features['Point']:
-                with open("temp_point.geojson", "w", encoding="utf-8") as f:
-                    json.dump({"type": "FeatureCollection", "features": features['Point']}, f, ensure_ascii=False)
-                geojson_files.append(("temp_point.geojson", "point"))
-
-            if features['LineString']:
-                with open("temp_line.geojson", "w", encoding="utf-8") as f:
-                    json.dump({"type": "FeatureCollection", "features": features['LineString']}, f, ensure_ascii=False)
-                geojson_files.append(("temp_line.geojson", "line"))
-
-            if not geojson_files:
-                print("❌ 변환할 데이터가 없습니다.")
+            except Exception as e:
+                print(f"❌ 입력 파일 다운로드 실패: {e}")
                 return
 
+        print(f"2. 좌표 변환 및 GeoJSON 생성 ({source_crs} -> {target_crs})...")
+        try:
+            if not convert_dxf_to_geojson(pid, source_crs, selected_target_layers, dxf_path=local_dxf, centerline_layer=centerline_layer, reverse_chainage=is_reverse):
+                print("❌ GeoJSON 생성 실패")
+                return
         except Exception as e:
             print(f"❌ 변환 중 오류 발생: {e}")
             return
@@ -829,8 +1043,15 @@ def run_conversion(b):
             "-z22", "--drop-densest-as-needed", "--extend-zooms-if-still-dropping", "--force",
             "--no-line-simplification", "--no-tiny-polygon-reduction", "-r1"
         ]
-        for gj, layer in geojson_files:
-            cmd.extend(["-L", f"{layer}:{gj}"])
+        if os.path.exists('temp_polygon.geojson'):
+            cmd.extend(['-L', 'polygon:temp_polygon.geojson'])
+        if os.path.exists('temp_point.geojson'):
+            cmd.extend(['-L', 'point:temp_point.geojson'])
+        if os.path.exists('temp_line.geojson'):
+            cmd.extend(['-L', 'line:temp_line.geojson'])
+        if not any(os.path.exists(f) for f in ['temp_polygon.geojson', 'temp_point.geojson', 'temp_line.geojson']):
+            if os.path.exists('temp_combined.geojson'):
+                cmd.extend(['-L', 'data:temp_combined.geojson'])
 
         try:
             subprocess.run(cmd, check=True, capture_output=True)
@@ -839,20 +1060,22 @@ def run_conversion(b):
             return
 
         print("4. R2 업로드 및 메타데이터 갱신...")
-        r2_key = f"cad_data/cad_{pid}_Data.pmtiles"
         try:
             with open(pm_path, 'rb') as f:
-                r2.upload_file(r2_key, f, 'application/vnd.pmtiles') # cache_control은 upload_file 수정 필요 혹은 기본값 사용
-                # R2Manager.upload_file에 cache_control 인자가 없으므로 put_object 직접 호출 권장하나,
-                # 여기선 기존 upload_file 사용 (CacheControl 고정됨). 필요시 R2Manager 수정.
-                # 위 R2Manager 클래스 정의를 보면 CacheControl="public, max-age=31536000" 고정임.
+                r2.upload_file(f"cad_data/cad_{pid}_Data.pmtiles", f, 'application/vnd.pmtiles', cache_control=cache_policy)
+            if os.path.exists('temp_combined.geojson'):
+                with open('temp_combined.geojson', 'rb') as f:
+                    r2.upload_file(f"cad_data/CAD_{pid}.geojson", f, 'application/geo+json', cache_control=cache_policy)
 
-            db.upsert_cad_file_metadata(pid, 'pmtiles', r2_key, os.path.getsize(pm_path), source_crs=source_crs)
+            db.upsert_cad_file_metadata(pid, 'pmtiles', f"cad_data/cad_{pid}_Data.pmtiles", os.path.getsize(pm_path), source_crs=source_crs)
+            db.upsert_cad_file_metadata(pid, 'geojson', f"cad_data/CAD_{pid}.geojson", os.path.getsize('temp_combined.geojson') if os.path.exists('temp_combined.geojson') else 0, source_crs=source_crs)
             print("✅ 모든 작업 완료!")
 
-            # 임시 파일 정리
-            for f in [local_dxf, pm_path, "temp_point.geojson", "temp_line.geojson", "temp_polygon.geojson"]:
+            run_recalculation(pid, local_dxf)
+
+            for f in [local_dxf, local_zip, pm_path, 'temp_point.geojson', 'temp_line.geojson', 'temp_polygon.geojson', 'temp_combined.geojson']:
                 if os.path.exists(f): os.remove(f)
+            if os.path.isdir(local_shp_dir): shutil.rmtree(local_shp_dir)
 
             load_files(pid)
 
