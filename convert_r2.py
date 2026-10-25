@@ -401,11 +401,45 @@ def convert_shp_to_dxf_server(shp_paths, dxf_path, layer_field='LAYER'):
 
         for shp_path in shp_paths:
             print(f"  -> Processing: {os.path.basename(shp_path)}")
-            try:
-                sf = shapefile.Reader(shp_path, encoding='cp949')
-            except Exception as e:
-                print(f"     ❌ Failed to read {shp_path}: {e}")
-                continue
+            # [수정] 인코딩 자동 감지 (CPG 파일 확인 및 UTF-8 / CP949 / EUC-KR 순차 시도)
+            sf = None
+            cpg_path = os.path.splitext(shp_path)[0] + ".cpg"
+            candidate_encodings = []
+            if os.path.exists(cpg_path):
+                try:
+                    with open(cpg_path, 'r', encoding='latin1') as cpg_f:
+                        cpg_enc = cpg_f.read().strip().lower()
+                        if cpg_enc:
+                            candidate_encodings.append(cpg_enc)
+                except: pass
+            
+            for enc in ['utf-8', 'cp949', 'euc-kr']:
+                if enc not in candidate_encodings:
+                    candidate_encodings.append(enc)
+
+            detected_encoding = None
+            for enc in candidate_encodings:
+                try:
+                    test_sf = shapefile.Reader(shp_path, encoding=enc)
+                    _ = test_sf.fields
+                    if len(test_sf) > 0:
+                        _ = test_sf.record(0)
+                    sf = test_sf
+                    detected_encoding = enc
+                    break
+                except Exception:
+                    continue
+
+            if sf is None:
+                try:
+                    sf = shapefile.Reader(shp_path, encoding='utf-8', encodingErrors='ignore')
+                    detected_encoding = 'utf-8 (ignore errors)'
+                except Exception as e:
+                    print(f"     ❌ Failed to read {shp_path}: {e}")
+                    continue
+
+            print(f"     ℹ️ SHP 인코딩 적용: {detected_encoding}")
+
 
             # 필드 인덱스 찾기
             fields = [f[0].upper() for f in sf.fields[1:]]
@@ -854,9 +888,23 @@ if __name__ == "__main__":
                     conversion_ready = True
         elif input_type == 'zip':
             if download_from_r2(f"cad_data/CAD_{project_id}.zip", "input.zip"):
-                # 압축 해제 후 SHP 찾기
+                # [수정] 한글 파일명 깨짐 방지 압축 해제
+                os.makedirs("temp_shp", exist_ok=True)
                 with zipfile.ZipFile("input.zip", 'r') as zip_ref:
-                    zip_ref.extractall("temp_shp")
+                    for member in zip_ref.infolist():
+                        filename = member.filename
+                        for enc in ['cp949', 'euc-kr', 'utf-8']:
+                            try:
+                                filename = member.filename.encode('cp437').decode(enc)
+                                break
+                            except: pass
+                        target_path = os.path.join("temp_shp", filename)
+                        if member.is_dir():
+                            os.makedirs(target_path, exist_ok=True)
+                        else:
+                            os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                            with zip_ref.open(member) as source, open(target_path, "wb") as target:
+                                target.write(source.read())
                 
                 shp_files = []
                 for root, dirs, files in os.walk("temp_shp"):
