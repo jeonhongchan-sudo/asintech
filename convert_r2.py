@@ -188,7 +188,7 @@ def dxf_to_geojson(project_id, source_crs, target_layers, centerline_layer=None,
         def process_entity(e, is_inside_block=False):
             try:
                 # [복구] 과거의 안정적인 레이어 필터링 방식
-                if target_layers and e.dxf.layer not in target_layers: return
+                if not is_inside_block and target_layers and e.dxf.layer not in target_layers: return
 
                 dxftype = e.dxftype()
 
@@ -339,7 +339,7 @@ def dxf_to_geojson(project_id, source_crs, target_layers, centerline_layer=None,
                     if e.is_closed and coords[0] != coords[-1]: coords.append(coords[0])
                     if e.is_closed and orig_coords[0] != orig_coords[-1]: orig_coords.append(orig_coords[0])
                     geom_type = "LineString"
-                                elif dxftype == 'CIRCLE':
+                elif dxftype == 'CIRCLE':
                     try:
                         # 원 둘레를 미세 선분으로 분할하여 닫힌 LineString으로 변환
                         points = list(path.make_path(e).flattening(0.01))
