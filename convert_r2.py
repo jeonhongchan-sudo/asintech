@@ -339,12 +339,24 @@ def dxf_to_geojson(project_id, source_crs, target_layers, centerline_layer=None,
                     if e.is_closed and coords[0] != coords[-1]: coords.append(coords[0])
                     if e.is_closed and orig_coords[0] != orig_coords[-1]: orig_coords.append(orig_coords[0])
                     geom_type = "LineString"
-                elif dxftype == 'CIRCLE':
-                    geom_type = "Point"
-                    p = e.dxf.center
-                    coords = transformer.transform(p[0], p[1])
-                    orig_coords = [p[0], p[1]]
-                    props['radius'] = e.dxf.radius
+                                elif dxftype == 'CIRCLE':
+                    try:
+                        # 원 둘레를 미세 선분으로 분할하여 닫힌 LineString으로 변환
+                        points = list(path.make_path(e).flattening(0.01))
+                        if len(points) >= 2:
+                            coords = [transformer.transform(p[0], p[1]) for p in points]
+                            orig_coords = [[p[0], p[1]] for p in points]
+                            if coords[0] != coords[-1]:
+                                coords.append(coords[0])
+                                orig_coords.append(orig_coords[0])
+                            geom_type = "LineString"
+                            props['radius'] = e.dxf.radius
+                    except Exception:
+                        geom_type = "Point"
+                        p = e.dxf.center
+                        coords = transformer.transform(p[0], p[1])
+                        orig_coords = [p[0], p[1]]
+                        props['radius'] = e.dxf.radius
                 elif dxftype in ['TEXT', 'MTEXT', 'POINT', 'INSERT']:
                     geom_type = "Point"
                     p = e.dxf.insert if dxftype in ['TEXT', 'MTEXT', 'INSERT'] else e.dxf.location
